@@ -1,0 +1,219 @@
+/// Model metadata and sibling parsing for Hugging Face model API responses.
+///
+/// The parser accepts the metadata object returned by `/api/models/{repo}` (with
+/// `blobs=true`, or without it) and reduces it to the fields needed to plan reads. Unknown
+/// top-level and sibling keys are skipped; wrong JSON types, missing required members,
+/// duplicate/unsafe sibling paths, invalid LFS digests, and conflicting sizes fail closed.
+namespace hub
+
+/// One LFS pointer summary from a sibling object.
+@derive(std.Eq)
+pub struct LfsInfo {
+    pub sha256: str,
+    pub size: u64,
+    pub pointer_size: Option<u64> = Option.None,
+}
+
+/// One file entry from a model's `siblings` array.
+@derive(std.Eq)
+pub struct Sibling {
+    /// Repository-relative path from `rfilename`.
+    pub path: str,
+    /// Byte size from `size` or, when absent, `lfs.size`. `None` means unknown.
+    pub size: Option<u64> = Option.None,
+    /// Provider blob id from `blobId`, when present.
+    pub blob_id: Option<str> = Option.None,
+    /// LFS pointer metadata when the file is stored in LFS.
+    pub lfs: Option<LfsInfo> = Option.None,
+}
+
+/// Parsed model metadata needed for read-only planning.
+@derive(std.Eq)
+pub struct ModelInfo {
+    pub id: str,
+    pub sha: Option<str> = Option.None,
+    pub private: bool = false,
+    pub gated: bool = false,
+    pub disabled: bool = false,
+    pub tags: Vec<str> = [],
+    pub siblings: Vec<Sibling> = [],
+}
+
+/// Why a metadata document was rejected.
+@derive(std.Eq)
+pub struct MetadataError {
+    pub message: str,
+}
+
+/// True when `s` consists of exactly 64 ASCII hex digits.
+pub fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct RawLfs {
+    sha256: Option<str> = Option.None,
+    size: Option<u64> = Option.None,
+    @std.Json(rename: "pointerSize") pointer_size: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+priv struct RawSibling {
+    rfilename: Option<str> = Option.None,
+    size: Option<u64> = Option.None,
+    @std.Json(rename: "blobId") blob_id: Option<str> = Option.None,
+    lfs: Option<RawLfs> = Option.None,
+}
+
+@derive(std.Json)
+priv struct RawModel {
+    id: Option<str> = Option.None,
+    @std.Json(rename: "modelId") model_id: Option<str> = Option.None,
+    sha: Option<str> = Option.None,
+    @std.Json(rename: "private") is_private: Option<bool> = Option.None,
+    gated: Option<std.json.Value> = Option.None,
+    disabled: Option<bool> = Option.None,
+    tags: Option<Vec<str>> = Option.None,
+    siblings: Option<Vec<RawSibling>> = Option.None,
+}
+
+priv fn meta_error(move message: str) -> MetadataError {
+    MetadataError { message }
+}
+
+priv fn parse_gated(raw: Option<std.json.Value>) -> bool fails { MetadataError } {
+    match raw {
+        .None => false,
+        .Some(v) => match v {
+            std.json.Value.Null => false,
+            std.json.Value.Bool { value } => value,
+            std.json.Value.Str { value } => value.len() > 0u64,
+            _ => fail meta_error("gated must be a boolean, string, or null"),
+        },
+    }
+}
+
+priv fn convert_lfs(move raw: Option<RawLfs>) -> (Option<LfsInfo>, Option<u64>) fails { MetadataError } {
+    match raw {
+        .None => (Option.None, Option.None),
+        .Some(v) => {
+            let RawLfs { sha256, size, pointer_size } = move v
+            let digest: str = match sha256 {
+                .Some(d) => d,
+                .None => fail meta_error("lfs.sha256 is required when lfs is present"),
+            }
+            if !is_sha256_hex(digest) {
+                fail meta_error("lfs.sha256 must be exactly 64 ASCII hex digits")
+            }
+            let bytes: u64 = match size {
+                .Some(n) => n,
+                .None => fail meta_error("lfs.size is required when lfs is present"),
+            }
+            (
+                Option.Some(LfsInfo { sha256: digest, size: bytes, pointer_size }),
+                Option.Some(bytes),
+            )
+        },
+    }
+}
+
+priv fn convert_sibling(move raw: RawSibling) -> Sibling fails { MetadataError } {
+    let RawSibling { rfilename, size, blob_id, lfs } = move raw
+    let path: str = match rfilename {
+        .Some(p) => p,
+        .None => fail meta_error("sibling is missing rfilename"),
+    }
+    try {
+        validate_path(path)?
+    } catch {
+        err => {
+            let _ = err
+            fail meta_error("sibling rfilename is not a safe repository-relative path: $path")
+        },
+    }
+    match blob_id {
+        .Some(id) if id.len() == 0u64 => fail meta_error("sibling blobId must not be empty for $path"),
+        _ => (),
+    }
+    let (lfs_info, lfs_size) = convert_lfs(move lfs)?
+    let resolved_size: Option<u64> = match size {
+        .Some(n) => match lfs_size {
+            .Some(ln) if ln != n => fail meta_error("sibling size and lfs.size disagree for $path"),
+            _ => Option.Some(n),
+        },
+        .None => lfs_size,
+    }
+    Sibling { path, size: resolved_size, blob_id, lfs: lfs_info }
+}
+
+/// Parses a model metadata JSON object into [[ModelInfo]].
+///
+/// `id` is preferred and `modelId` is accepted as a fallback; the result must be a valid
+/// `owner/name` repository id. `siblings` must be present (it may be empty), every sibling
+/// needs a safe `rfilename`, duplicate paths fail, and each LFS object needs a 64-hex-digit
+/// `sha256` plus a `size`. If both `size` and `lfs.size` exist they must agree.
+pub fn parse_model_info(json: str) -> ModelInfo fails { MetadataError } {
+    let raw: RawModel = try {
+        std.json.decode<RawModel>(json)?
+    } catch {
+        err => {
+            let _ = err
+            fail meta_error("metadata is not a valid model JSON object for the expected fields")
+        },
+    }
+    let RawModel { id, model_id, sha, is_private, gated, disabled, tags, siblings } = move raw
+    let chosen_id: str = match id {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => match model_id {
+            .Some(v) if v.len() > 0u64 => v,
+            _ => fail meta_error("metadata is missing id/modelId"),
+        },
+    }
+    try {
+        validate_repo(chosen_id)?
+    } catch {
+        err => {
+            let _ = err
+            fail meta_error("metadata id is not a valid owner/name model id: $chosen_id")
+        },
+    }
+    match sha {
+        .Some(v) if v.len() == 0u64 => fail meta_error("sha must not be empty when present"),
+        _ => (),
+    }
+    let gated_flag: bool = parse_gated(gated)?
+    let raw_siblings: Vec<RawSibling> = match siblings {
+        .Some(v) => v,
+        .None => fail meta_error("metadata is missing siblings"),
+    }
+    let out_siblings: Vec<Sibling> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for sib in move raw_siblings {
+        let parsed: Sibling = convert_sibling(move sib)?
+        if seen.contains(parsed.path) {
+            fail meta_error("metadata has a duplicate sibling path: ${parsed.path}")
+        }
+        seen.insert(parsed.path.clone(), true)
+        out_siblings.push(move parsed)
+    }
+    ModelInfo {
+        id: chosen_id,
+        sha,
+        private: is_private ?? false,
+        gated: gated_flag,
+        disabled: disabled ?? false,
+        tags: tags ?? [],
+        siblings: out_siblings,
+    }
+}

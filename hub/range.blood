@@ -1,0 +1,270 @@
+/// Strict validation of HTTP range responses used by resumable reads.
+///
+/// No bytes are written here. Callers inspect [[RangeOutcome]]: `Partial` means the exact
+/// requested byte span is present and may be appended at `start`; `Complete` means the
+/// server ignored `Range` and returned the whole file for a request that began at byte 0,
+/// so the caller must replace instead of append. Every length is checked against the
+/// expected total from the [[DownloadPlan]].
+namespace hub
+
+/// Exclusive-end-free byte range expectation for one GET request.
+///
+/// `start` and `end` are inclusive byte offsets, `total` is the complete file size, and
+/// `etag` optionally pins the representation returned by the previous response.
+@derive(std.Eq)
+pub struct RangeExpectation {
+    pub start: u64,
+    pub end: u64,
+    pub total: u64,
+    pub etag: Option<str> = Option.None,
+}
+
+/// Parsed `Content-Range: bytes start-end/total`.
+@derive(std.Eq, Copy)
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: u64,
+}
+
+/// Classification of a validated response. The bytes remain in the response body.
+@derive(std.Eq)
+pub enum RangeOutcome {
+    /// `206 Partial Content` carrying exactly `[start, end]` of `total`.
+    Partial {
+        start: u64,
+        end: u64,
+        total: u64,
+        etag: Option<str>,
+    },
+    /// `200 OK` carrying the complete `total`-byte representation for a request at byte 0.
+    Complete {
+        total: u64,
+        etag: Option<str>,
+    },
+}
+
+/// Why a range header or response failed validation.
+@derive(std.Eq)
+pub enum RangeError {
+    InvalidExpectation { detail: str },
+    UnexpectedStatus { status: u16 },
+    DuplicateHeader { name: str },
+    MissingHeader { name: str },
+    InvalidContentRange { value: str },
+    RangeMismatch {
+        expected_start: u64,
+        expected_end: u64,
+        got_start: u64,
+        got_end: u64,
+    },
+    TotalMismatch { expected: u64, got: u64 },
+    InvalidContentLength { value: str },
+    ContentLengthMismatch { header: u64, body: u64 },
+    BodyLength { got: u64, expected: u64 },
+    UnexpectedFull { status: u16, start: u64 },
+    EntityTagMismatch { expected: str, got: str },
+}
+
+priv fn decimal_u64(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return Option.None
+    }
+    let bytes: [u8] = s
+    let value: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            return Option.None
+        }
+        value = value * 10u64 + digit
+    }
+    Option.Some(value)
+}
+
+/// Builds the `Range` request header value `bytes start-end` after checking `start <= end`.
+pub fn range_header_value(start: u64, end: u64) -> str fails { RangeError } {
+    if start > end {
+        fail RangeError.InvalidExpectation { detail: "range start must not exceed range end" }
+    }
+    "bytes $start-$end"
+}
+
+/// Parses a strict, complete `Content-Range` header value (`bytes start-end/total`).
+///
+/// Returns `None` for a wrong unit, unsatisfied `*`, malformed/overflowing decimal, extra
+/// whitespace, extra members, `start > end`, or `end >= total`.
+pub fn parse_content_range(value: str) -> Option<ContentRange> {
+    let v: str = value.trim().clone()
+    if v.len() <= 6u64 || !v.starts_with("bytes ") {
+        return Option.None
+    }
+    let rest: str = v[6u64..v.len()].clone()
+    let halves: Vec<str> = rest.split("/")
+    if halves.len() != 2u64 {
+        return Option.None
+    }
+    let span: str = halves[0]
+    let total_part: str = halves[1]
+    let bounds: Vec<str> = span.split("-")
+    if bounds.len() != 2u64 {
+        return Option.None
+    }
+    let start: u64 = match decimal_u64(bounds[0]) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let end: u64 = match decimal_u64(bounds[1]) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let total: u64 = match decimal_u64(total_part) {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    if total == 0u64 || start > end || end >= total {
+        return Option.None
+    }
+    Option.Some(ContentRange { start, end, total })
+}
+
+priv fn single_header(resp: Response, name: str) -> Option<str> fails { RangeError } {
+    let count: u64 = 0u64
+    let value: Option<str> = Option.None
+    for h in resp.headers {
+        if header_name_eq(h.name, name) {
+            if count > 0u64 {
+                fail RangeError.DuplicateHeader { name: name.clone() }
+            }
+            value = Option.Some(h.value.trim().clone())
+            count += 1u64
+        }
+    }
+    value
+}
+
+priv fn check_etag(expected: Option<str>, actual: Option<str>) fails { RangeError } {
+    match expected.clone() {
+        .None => (),
+        .Some(want) => match actual.clone() {
+            .Some(got) => {
+                if got != want {
+                    fail RangeError.EntityTagMismatch { expected: want, got }
+                }
+            },
+            .None => fail RangeError.EntityTagMismatch { expected: want, got: "" },
+        },
+    }
+}
+
+priv fn check_content_length(resp: Response, body_len: u64) fails { RangeError } {
+    match single_header(resp, "Content-Length")? {
+        .None => (),
+        .Some(raw) => {
+            let declared: u64 = match decimal_u64(raw) {
+                .Some(n) => n,
+                .None => fail RangeError.InvalidContentLength { value: raw.clone() },
+            }
+            if declared != body_len {
+                fail RangeError.ContentLengthMismatch { header: declared, body: body_len }
+            }
+        },
+    }
+}
+
+priv fn validate_expectation(exp: RangeExpectation) fails { RangeError } {
+    if exp.total == 0u64 {
+        fail RangeError.InvalidExpectation { detail: "expected total must be greater than zero" }
+    }
+    if exp.start > exp.end {
+        fail RangeError.InvalidExpectation { detail: "range start must not exceed range end" }
+    }
+    if exp.end >= exp.total {
+        fail RangeError.InvalidExpectation { detail: "range end must be less than total" }
+    }
+    match exp.etag {
+        .None => (),
+        .Some(tag) => {
+            if tag.trim().len() == 0u64 {
+                fail RangeError.InvalidExpectation { detail: "expected ETag must not be empty" }
+            }
+        },
+    }
+}
+
+priv fn validate_partial(resp: Response, exp: RangeExpectation) -> RangeOutcome fails { RangeError } {
+    let raw_cr: str = match single_header(resp, "Content-Range")? {
+        .Some(v) => v,
+        .None => fail RangeError.MissingHeader { name: "Content-Range" },
+    }
+    let cr: ContentRange = match parse_content_range(raw_cr) {
+        .Some(v) => v,
+        .None => fail RangeError.InvalidContentRange { value: raw_cr.clone() },
+    }
+    if cr.start != exp.start || cr.end != exp.end {
+        fail RangeError.RangeMismatch {
+            expected_start: exp.start,
+            expected_end: exp.end,
+            got_start: cr.start,
+            got_end: cr.end,
+        }
+    }
+    if cr.total != exp.total {
+        fail RangeError.TotalMismatch { expected: exp.total, got: cr.total }
+    }
+    let etag: Option<str> = single_header(resp, "ETag")?
+    check_etag(exp.etag, etag)?
+    let body_len: u64 = resp.body.len()
+    let want_len: u64 = exp.end - exp.start + 1u64
+    if body_len != want_len {
+        fail RangeError.BodyLength { got: body_len, expected: want_len }
+    }
+    check_content_length(resp, body_len)?
+    RangeOutcome.Partial {
+        start: cr.start,
+        end: cr.end,
+        total: cr.total,
+        etag,
+    }
+}
+
+priv fn validate_full(resp: Response, exp: RangeExpectation) -> RangeOutcome fails { RangeError } {
+    if exp.start != 0u64 {
+        fail RangeError.UnexpectedFull { status: 200u16, start: exp.start }
+    }
+    let etag: Option<str> = single_header(resp, "ETag")?
+    check_etag(exp.etag, etag)?
+    let body_len: u64 = resp.body.len()
+    if body_len != exp.total {
+        fail RangeError.BodyLength { got: body_len, expected: exp.total }
+    }
+    check_content_length(resp, body_len)?
+    RangeOutcome.Complete { total: exp.total, etag }
+}
+
+/// Validates a buffered response against one range expectation and known total size.
+///
+/// - `206 Partial Content` requires exactly one valid `Content-Range` whose start, end,
+///   and total all equal the expectation (offsets are inclusive), a body of exactly
+///   `end - start + 1` bytes, an optional `Content-Length` equal to the body length, and
+///   an `ETag` matching `expectation.etag` when one was supplied.
+/// - `200 OK` is accepted only when `start == 0`; the body must be exactly `total` bytes
+///   and `Content-Length` (when present) must match. The caller must treat it as a full
+///   replacement, never append it.
+/// - Every other status, duplicate framing headers, missing `Content-Range`, and any
+///   length or validator mismatch fail closed.
+pub fn validate_range_response(resp: Response, expectation: RangeExpectation) -> RangeOutcome fails { RangeError } {
+    validate_expectation(expectation)?
+    if resp.status == 206u16 {
+        validate_partial(resp, expectation)?
+    } else if resp.status == 200u16 {
+        validate_full(resp, expectation)?
+    } else {
+        fail RangeError.UnexpectedStatus { status: resp.status }
+    }
+}

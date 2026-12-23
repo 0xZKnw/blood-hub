@@ -1,0 +1,10 @@
+{
+  "modelId": "acme/gated-model",
+  "gated": "manual",
+  "siblings": [
+    {
+      "rfilename": "pytorch_model.bin",
+      "size": 1234
+    }
+  ]
+}

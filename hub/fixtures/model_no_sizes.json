@@ -1,0 +1,7 @@
+{
+  "id": "acme/tiny-model",
+  "siblings": [
+    {"rfilename": "config.json"},
+    {"rfilename": "tokenizer.json", "size": 42}
+  ]
+}

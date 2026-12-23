@@ -1,0 +1,119 @@
+/// Bounded, read-only download planning from parsed model metadata.
+namespace hub
+
+/// Default cap on files in one plan.
+pub const DEFAULT_MAX_FILES: u64 = 64u64;
+/// Default per-file byte ceiling (8 GiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 8_589_934_592u64;
+/// Default total plan byte ceiling (16 GiB).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 17_179_869_184u64;
+
+/// Hard bounds applied while building a [[DownloadPlan]]. All fields are inclusive maxima.
+@derive(std.Eq, Copy)
+pub struct PlanLimits {
+    pub max_files: u64 = DEFAULT_MAX_FILES,
+    pub max_file_bytes: u64 = DEFAULT_MAX_FILE_BYTES,
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES,
+}
+
+/// One validated file to fetch from the revision-pinned resolve URL.
+@derive(std.Eq)
+pub struct PlannedFile {
+    pub path: str,
+    pub size: u64,
+    pub url: str,
+    pub sha256: Option<str> = Option.None,
+}
+
+/// A bounded, deterministic (metadata order) plan of raw file reads.
+@derive(std.Eq)
+pub struct DownloadPlan {
+    pub repo: str,
+    pub revision: str,
+    pub files: Vec<PlannedFile>,
+    pub total_bytes: u64,
+}
+
+/// Why a [[DownloadPlan]] was rejected.
+@derive(std.Eq)
+pub enum PlanError {
+    Url { err: UrlError },
+    NoFiles,
+    DuplicatePath { path: str },
+    UnknownSize { path: str },
+    TooManyFiles { limit: u64, got: u64 },
+    FileTooLarge { path: str, size: u64, limit: u64 },
+    TotalTooLarge { limit: u64 },
+}
+
+/// Builds a bounded [[DownloadPlan]] for every sibling in `info`.
+///
+/// Fails when any sibling has no size, a path is duplicated, the file count exceeds
+/// `limits.max_files`, a single file exceeds `limits.max_file_bytes`, or the running total
+/// exceeds `limits.max_total_bytes` (checked without overflow). An empty repository fails
+/// with [[PlanError.NoFiles]]. Each file URL is built with [[file_url]], so every planned
+/// path is revalidated and percent-encoded before it can be requested.
+pub fn build_plan(
+    info: ModelInfo,
+    repo: str,
+    revision: str,
+    limits: PlanLimits = PlanLimits {},
+) -> DownloadPlan fails { PlanError } {
+    try {
+        validate_repo(repo)?
+        validate_revision(revision)?
+    } catch {
+        err => fail PlanError.Url { err },
+    }
+    if info.siblings.len() == 0u64 {
+        fail PlanError.NoFiles
+    }
+    if info.siblings.len() > limits.max_files {
+        fail PlanError.TooManyFiles { limit: limits.max_files, got: info.siblings.len() }
+    }
+    let files: Vec<PlannedFile> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    for sib in info.siblings {
+        count += 1u64
+        if count > limits.max_files {
+            fail PlanError.TooManyFiles { limit: limits.max_files, got: count }
+        }
+        if seen.contains(sib.path) {
+            fail PlanError.DuplicatePath { path: sib.path.clone() }
+        }
+        seen.insert(sib.path.clone(), true)
+        let size: u64 = match sib.size {
+            .Some(n) => n,
+            .None => fail PlanError.UnknownSize { path: sib.path.clone() },
+        }
+        if size > limits.max_file_bytes {
+            fail PlanError.FileTooLarge {
+                path: sib.path.clone(),
+                size,
+                limit: limits.max_file_bytes,
+            }
+        }
+        if total > limits.max_total_bytes || size > limits.max_total_bytes - total {
+            fail PlanError.TotalTooLarge { limit: limits.max_total_bytes }
+        }
+        total += size
+        let url: str = try {
+            file_url(repo, revision, sib.path)?
+        } catch {
+            err => fail PlanError.Url { err },
+        }
+        let digest: Option<str> = match sib.lfs {
+            .Some(l) => Option.Some(l.sha256.clone()),
+            .None => Option.None,
+        }
+        files.push(move PlannedFile {
+            path: sib.path.clone(),
+            size,
+            url,
+            sha256: digest,
+        })
+    }
+    DownloadPlan { repo: repo.clone(), revision: revision.clone(), files, total_bytes: total }
+}

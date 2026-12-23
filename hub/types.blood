@@ -1,0 +1,71 @@
+/// Shared read-only transport seam and small response types for `hub`.
+///
+/// The package never opens sockets, resolves DNS, terminates TLS, stores credentials, or
+/// touches user files. Applications provide a [[Transport]] backed by Blood's official
+/// `pkg/http` client (or by deterministic fixtures in tests).
+namespace hub
+
+/// One HTTP response header as text. Header names compare ASCII case-insensitively.
+@derive(std.Eq)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// One read-only request handed to an injected [[Transport]].
+///
+/// `max_response_bytes` is the caller's buffering ceiling. A transport backed by the
+/// official HTTP client should pass it to `http.ClientRequest.with_max_response_bytes`;
+/// the hub client also rejects oversized buffered fixture responses after receipt.
+@derive(std.Eq)
+pub struct Request {
+    pub url: str,
+    pub headers: Vec<Header> = [],
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES,
+}
+
+/// A complete buffered HTTP response returned by an injected [[Transport]].
+///
+/// `body` holds the raw response octets. A transport must not decompress a ranged body:
+/// `Content-Range` offsets refer to the unencoded representation, so hub requests send
+/// `Accept-Encoding: identity` for range fetches.
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Failure reported by an application-provided [[Transport]].
+@derive(std.Eq)
+pub struct TransportError {
+    pub detail: str,
+}
+
+/// Read-only GET transport contract injected by the application.
+///
+/// hub never implements HTTP or TLS itself. Production callers adapt Blood's official
+/// `pkg/http` client (`http.Client` + `execute_with_redirects` or `ClientFetch`) to this
+/// service; tests provide a fixture layer. Transports own timeouts, byte caps, redirect
+/// policy, trust roots, and TLS verification. See README.md for the pre-alpha TLS warning.
+pub service Transport {
+    /// Sends one HTTPS GET and returns the complete buffered response.
+    fn get(req: Request) -> Response fails { TransportError };
+}
+
+/// Default buffered response ceiling (8 MiB) for metadata and small range requests.
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 8_388_608u64;
+
+/// Whether two ASCII header names are equal ignoring ASCII case.
+pub fn header_name_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// First response header value matching `name` ASCII case-insensitively, trimmed.
+pub fn response_header(resp: Response, name: str) -> Option<str> {
+    for h in resp.headers {
+        if header_name_eq(h.name, name) {
+            return Option.Some(h.value.trim().clone())
+        }
+    }
+    Option.None
+}

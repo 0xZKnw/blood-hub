@@ -1,0 +1,7 @@
+{
+  "id": "acme/tiny-model",
+  "siblings": [
+    {"rfilename": "../escape.bin", "size": 1},
+    {"rfilename": "config.json", "size": 2}
+  ]
+}

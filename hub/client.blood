@@ -1,0 +1,163 @@
+/// Read-only Hugging Face Hub client over an injected [[Transport]].
+///
+/// Construct with a validated repository and revision, then fetch model metadata, build a
+/// bounded download plan, and validate resumable range responses. No credentials, tokens,
+/// cookies, redirects, sockets, TLS, or filesystem writes live in this package.
+namespace hub
+
+/// One failure from a [[Client]] operation.
+@derive(std.Eq)
+pub enum ClientError {
+    Url { err: UrlError },
+    Transport { err: TransportError },
+    HttpStatus { status: u16 },
+    ResponseTooLarge { got: u64, limit: u64 },
+    Metadata { err: MetadataError },
+    Plan { err: PlanError },
+    Range { err: RangeError },
+}
+
+/// Read-only client bound to one `repo` and `revision`.
+pub struct Client {
+    priv repo: str,
+    priv revision: str,
+    priv max_response_bytes: u64,
+}
+
+/// Validates `repo` and `revision` and creates a client with a buffered response ceiling.
+///
+/// The ceiling defaults to [[DEFAULT_MAX_RESPONSE_BYTES]] (8 MiB). Pass a larger explicit
+/// value only when you intentionally allow a larger metadata document or full-file 200
+/// fallback; ranged reads normally request small chunks well under the default.
+pub fn Client.new(
+    repo: str,
+    revision: str,
+    max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES,
+) -> Client fails { UrlError } {
+    validate_repo(repo)?
+    validate_revision(revision)?
+    Client { repo: repo.clone(), revision: revision.clone(), max_response_bytes }
+}
+
+/// Repository id this client was constructed with.
+pub fn Client.repo(c: Client) -> str {
+    c.repo.clone()
+}
+
+/// Revision this client was constructed with.
+pub fn Client.revision(c: Client) -> str {
+    c.revision.clone()
+}
+
+/// Buffered response ceiling configured on this client.
+pub fn Client.max_response_bytes(c: Client) -> u64 {
+    c.max_response_bytes
+}
+
+/// Fetches and parses revision-pinned model metadata (`?blobs=true`).
+///
+/// The request carries only `Accept: application/json`; no Authorization or token header is
+/// ever added. Non-2xx status fails with [[ClientError.HttpStatus]], oversized buffered
+/// bodies fail with [[ClientError.ResponseTooLarge]], and malformed JSON fails with
+/// [[ClientError.Metadata]].
+pub fn Client.fetch_model_info(c: Client) -> ModelInfo needs { Transport } fails { ClientError } {
+    let url: str = try {
+        model_revision_api_url(c.repo, c.revision)?
+    } catch {
+        err => fail ClientError.Url { err },
+    }
+    let headers: Vec<Header> = []
+    headers.push(Header { name: "Accept", value: "application/json" })
+    let req: Request = Request {
+        url: url.clone(),
+        headers,
+        max_response_bytes: c.max_response_bytes,
+    }
+    let resp: Response = try {
+        Transport.get(req)?
+    } catch {
+        err => fail ClientError.Transport { err },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail ClientError.HttpStatus { status: resp.status }
+    }
+    let got: u64 = resp.body.len()
+    if got > c.max_response_bytes {
+        fail ClientError.ResponseTooLarge { got, limit: c.max_response_bytes }
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(resp.body.view_of())?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            fail ClientError.Metadata {
+                err: MetadataError { message: "metadata response body is not valid UTF-8" },
+            }
+        },
+    }
+    try {
+        parse_model_info(text)?
+    } catch {
+        err => fail ClientError.Metadata { err },
+    }
+}
+
+/// Builds a bounded [[DownloadPlan]] from already parsed metadata for this client's target.
+pub fn Client.plan_download(
+    c: Client,
+    info: ModelInfo,
+    limits: PlanLimits = PlanLimits {},
+) -> DownloadPlan fails { ClientError } {
+    try {
+        build_plan(info, c.repo, c.revision, limits)?
+    } catch {
+        err => fail ClientError.Plan { err },
+    }
+}
+
+/// Requests one inclusive byte range from the revision-pinned resolve URL and validates it.
+///
+/// Sends `Range: bytes=start-end` and `Accept-Encoding: identity`, so byte offsets refer to
+/// the unencoded file and no credentials are attached. The transport must enforce timeouts
+/// and redirect policy and must not transparently decompress the body. A valid `206` returns
+/// [[RangeOutcome.Partial]] (append at `start`); a valid full `200` for `start == 0` returns
+/// [[RangeOutcome.Complete]] (replace, do not append). The response bytes stay in the
+/// transport's buffered response; this function only validates and classifies them.
+pub fn Client.fetch_range(
+    c: Client,
+    path: str,
+    expectation: RangeExpectation,
+) -> RangeOutcome needs { Transport } fails { ClientError } {
+    let url: str = try {
+        file_url(c.repo, c.revision, path)?
+    } catch {
+        err => fail ClientError.Url { err },
+    }
+    let range_header: str = try {
+        range_header_value(expectation.start, expectation.end)?
+    } catch {
+        err => fail ClientError.Range { err },
+    }
+    let headers: Vec<Header> = []
+    headers.push(Header { name: "Accept-Encoding", value: "identity" })
+    headers.push(Header { name: "Range", value: range_header })
+    let req: Request = Request {
+        url: url.clone(),
+        headers,
+        max_response_bytes: c.max_response_bytes,
+    }
+    let resp: Response = try {
+        Transport.get(req)?
+    } catch {
+        err => fail ClientError.Transport { err },
+    }
+    let got: u64 = resp.body.len()
+    if got > c.max_response_bytes {
+        fail ClientError.ResponseTooLarge { got, limit: c.max_response_bytes }
+    }
+    try {
+        validate_range_response(resp, expectation)?
+    } catch {
+        err => fail ClientError.Range { err },
+    }
+}

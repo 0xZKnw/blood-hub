@@ -1,0 +1,969 @@
+/// Fixture-driven, offline tests for `hub`.
+namespace hub
+
+// --- fixture loading -------------------------------------------------------
+
+priv fn fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let primary = "hub/fixtures/$name"
+    if std.sys.Fs.exists(primary)? {
+        std.sys.Fs.read_text(primary)?
+    } else {
+        std.sys.Fs.read_text("fixtures/$name")?
+    }
+}
+
+priv fn fixture_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let primary = "hub/fixtures/$name"
+    if std.sys.Fs.exists(primary)? {
+        std.sys.Fs.read(primary)?
+    } else {
+        std.sys.Fs.read("fixtures/$name")?
+    }
+}
+
+// --- tiny assertion helpers ------------------------------------------------
+
+priv fn hdr(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn headers2(a_name: str, a_value: str, b_name: str, b_value: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    out.push(hdr(a_name, a_value))
+    out.push(hdr(b_name, b_value))
+    out
+}
+
+priv fn repo_rejected(repo: str) -> bool {
+    try {
+        validate_repo(repo)?
+        false
+    } catch {
+        err => match err {
+            UrlError.Repo { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn revision_rejected(revision: str) -> bool {
+    try {
+        validate_revision(revision)?
+        false
+    } catch {
+        err => match err {
+            UrlError.Revision { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn path_rejected(path: str) -> bool {
+    try {
+        validate_path(path)?
+        false
+    } catch {
+        err => match err {
+            UrlError.Path { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn metadata_error_of(text: str) -> str {
+    try {
+        let _ = parse_model_info(text)?
+        ""
+    } catch {
+        err => err.message,
+    }
+}
+
+priv fn plan_error_of(
+    info: ModelInfo,
+    repo: str,
+    revision: str,
+    limits: PlanLimits,
+) -> PlanError {
+    try {
+        let _ = build_plan(info, repo, revision, limits)?
+        PlanError.NoFiles
+    } catch {
+        err => err,
+    }
+}
+
+priv fn range_error_of(resp: Response, expectation: RangeExpectation) -> RangeError {
+    try {
+        let _ = validate_range_response(resp, expectation)?
+        RangeError.UnexpectedStatus { status: 0u16 }
+    } catch {
+        err => err,
+    }
+}
+
+priv fn model_info_error(c: Client) -> ClientError needs { Transport } {
+    try {
+        let _ = c.fetch_model_info()?
+        ClientError.HttpStatus { status: 0u16 }
+    } catch {
+        err => err,
+    }
+}
+
+priv fn fetch_range_error(c: Client, path: str, expectation: RangeExpectation) -> ClientError needs { Transport } {
+    try {
+        let _ = c.fetch_range(path, expectation)?
+        ClientError.HttpStatus { status: 0u16 }
+    } catch {
+        err => err,
+    }
+}
+
+// --- scripted fixture transport -------------------------------------------
+
+priv fn request_header(req: Request, name: str) -> Option<str> {
+    for h in req.headers {
+        if header_name_eq(h.name, name) {
+            return Option.Some(h.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn header_matches(req: Request, name: str, expected: Option<str>) -> bool {
+    match expected.clone() {
+        .None => request_header(req, name).is_none(),
+        .Some(want) => match request_header(req, name) {
+            .Some(got) => got == want,
+            .None => false,
+        },
+    }
+}
+
+priv layer FixtureTransport(
+    expected_url: str,
+    expected_range: Option<str>,
+    expected_accept: Option<str>,
+    expected_encoding: Option<str>,
+    expected_max: u64,
+    fail_detail: Option<str>,
+    resp_status: u16,
+    resp_headers: Vec<Header>,
+    resp_body: Vec<u8>,
+): Transport {
+    fn get(req: Request) -> Response fails { TransportError } {
+        if req.url != expected_url {
+            fail TransportError { detail: "unexpected URL: ${req.url}" }
+        }
+        if req.max_response_bytes != expected_max {
+            fail TransportError { detail: "unexpected max_response_bytes" }
+        }
+        if request_header(req, "Authorization").is_some() {
+            fail TransportError { detail: "unexpected Authorization header" }
+        }
+        if !header_matches(req, "Range", expected_range) {
+            fail TransportError { detail: "unexpected Range header" }
+        }
+        if !header_matches(req, "Accept", expected_accept) {
+            fail TransportError { detail: "unexpected Accept header" }
+        }
+        if !header_matches(req, "Accept-Encoding", expected_encoding) {
+            fail TransportError { detail: "unexpected Accept-Encoding header" }
+        }
+        match fail_detail.clone() {
+            .Some(detail) => fail TransportError { detail },
+            .None => (),
+        }
+        Response {
+            status: resp_status,
+            headers: resp_headers.clone(),
+            body: resp_body.clone(),
+        }
+    }
+}
+
+// --- URL construction ------------------------------------------------------
+
+test "URL builders validate and encode repository revision and file paths" {
+    assert model_api_url("acme/tiny-model")? == "https://huggingface.co/api/models/acme/tiny-model?blobs=true"
+    assert model_revision_api_url("acme/tiny-model", "main")? == "https://huggingface.co/api/models/acme/tiny-model/revision/main?blobs=true"
+    assert file_url("acme/tiny-model", "main", "config.json")? == "https://huggingface.co/acme/tiny-model/resolve/main/config.json"
+    assert file_url("acme/tiny-model", "v1.0-rc_2", "tokenizer/tokenizer.json")? == "https://huggingface.co/acme/tiny-model/resolve/v1.0-rc_2/tokenizer/tokenizer.json"
+    assert file_url("acme/tiny-model", "main", "sub dir/é#1.safetensors")? == "https://huggingface.co/acme/tiny-model/resolve/main/sub%20dir/%C3%A9%231.safetensors"
+    assert encode_path_segment("100% ~ok") == "100%25%20~ok"
+
+    let tricky: str = file_url("acme/tiny-model", "main", "a?x=1#frag")?
+    assert tricky == "https://huggingface.co/acme/tiny-model/resolve/main/a%3Fx%3D1%23frag"
+    assert !tricky.contains("?x=1")
+    assert !tricky.contains("#frag")
+
+    assert repo_rejected("")
+    assert repo_rejected("single")
+    assert repo_rejected("a/b/c")
+    assert repo_rejected("a/")
+    assert repo_rejected("/b")
+    assert repo_rejected("../x")
+    assert repo_rejected("a/..")
+    assert repo_rejected("a/b c")
+    assert repo_rejected("a/b?x")
+    assert repo_rejected("a/b%2Fc")
+    let long_segment: str = ""
+    for _i in 0..97 {
+        long_segment.push("a")
+    }
+    assert repo_rejected("acme/$long_segment")
+
+    assert revision_rejected("")
+    assert revision_rejected(".")
+    assert revision_rejected("..")
+    assert revision_rejected("a/b")
+    assert revision_rejected("refs/pr/1")
+    assert revision_rejected("main?x=1")
+    assert revision_rejected("main x")
+    let long_revision: str = ""
+    for _i in 0..129 {
+        long_revision.push("b")
+    }
+    assert revision_rejected(long_revision)
+
+    assert path_rejected("")
+    assert path_rejected("/config.json")
+    assert path_rejected("config.json/")
+    assert path_rejected("a//b")
+    assert path_rejected("./a")
+    assert path_rejected("a/../b")
+    assert path_rejected("a/.")
+    assert path_rejected("a\\b")
+    assert path_rejected("a\nb")
+    let long_path: str = ""
+    for _i in 0..1025 {
+        long_path.push("c")
+    }
+    assert path_rejected(long_path)
+    let deep_path: str = "a"
+    for _i in 0..128 {
+        deep_path.push("/a")
+    }
+    assert path_rejected(deep_path)
+}
+
+// --- metadata parsing ------------------------------------------------------
+
+test "metadata fixture parses siblings sizes and LFS fields" {
+    provide { std.sys.Host } {
+        let info: ModelInfo = parse_model_info(fixture_text("model_basic.json")?)?
+        assert info.id == "acme/tiny-model"
+        assert info.sha is .Some("0123456789abcdef0123456789abcdef01234567")
+        assert !info.private
+        assert !info.gated
+        assert !info.disabled
+        assert info.tags.len() == 2u64
+        assert info.tags[0] == "safetensors"
+        assert info.tags[1] == "tiny"
+        assert info.siblings.len() == 5u64
+
+        let config = info.siblings[0]
+        assert config.path == "config.json"
+        assert config.size is .Some(512u64)
+        assert config.blob_id is .Some("blob-config-512")
+        assert config.lfs is .None
+
+        let weights = info.siblings[1]
+        assert weights.path == "model.safetensors"
+        assert weights.size is .Some(20480u64)
+        assert weights.blob_id == Option.Some("blob-weights-20480")
+        let .Some(weights_lfs) = weights.lfs else { assert false; return }
+        assert weights_lfs.sha256 == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert weights_lfs.size == 20480u64
+        assert weights_lfs.pointer_size is .Some(128u64)
+
+        let unicode_entry = info.siblings[3]
+        assert unicode_entry.path == "sub dir/é.txt"
+        assert unicode_entry.size is .Some(10u64)
+        assert info.siblings[4].path == "README.md"
+        assert info.siblings[4].size is .Some(64u64)
+        assert info.siblings[4].lfs is .None
+
+        let gated: ModelInfo = parse_model_info(fixture_text("model_gated.json")?)?
+        assert gated.id == "acme/gated-model"
+        assert gated.gated
+        assert !gated.private
+        assert gated.sha is .None
+        assert gated.tags.len() == 0u64
+        assert gated.siblings.len() == 1u64
+        assert gated.siblings[0].path == "pytorch_model.bin"
+        assert gated.siblings[0].size is .Some(1234u64)
+
+    }
+}
+
+
+test "metadata parser fails closed on malformed or unsafe fixtures" {
+    provide { std.sys.Host } {
+        let mismatch: str = metadata_error_of(fixture_text("model_bad_size_mismatch.json")?)
+        assert mismatch.contains("disagree")
+        let bad_path: str = metadata_error_of(fixture_text("model_bad_path.json")?)
+        assert bad_path.contains("safe")
+        let missing: str = metadata_error_of(fixture_text("model_missing_siblings.json")?)
+        assert missing.contains("siblings")
+        let duplicate: str = metadata_error_of(fixture_text("model_duplicate.json")?)
+        assert duplicate.contains("duplicate")
+        let bad_lfs: str = metadata_error_of(fixture_text("model_bad_lfs.json")?)
+        assert bad_lfs.contains("sha256")
+        assert metadata_error_of("{not json").len() > 0u64
+        assert metadata_error_of("[]").len() > 0u64
+        assert metadata_error_of("{\"siblings\":[]}").len() > 0u64
+        assert metadata_error_of("{\"id\":\"single\",\"siblings\":[]}").len() > 0u64
+        assert metadata_error_of("{\"id\":\"acme/x\",\"siblings\":[{\"rfilename\":\"a\",\"size\":-1}]}").len() > 0u64
+        assert metadata_error_of("{\"id\":\"acme/x\",\"gated\":42,\"siblings\":[]}").len() > 0u64
+        assert is_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert !is_sha256_hex("0123")
+        assert !is_sha256_hex("z123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+    }
+}
+
+
+// --- bounded download plan -------------------------------------------------
+
+test "download plan fixture is bounded encoded and checksum aware" {
+    provide { std.sys.Host } {
+        let info: ModelInfo = parse_model_info(fixture_text("model_basic.json")?)?
+        let plan: DownloadPlan = build_plan(info, "acme/tiny-model", "v1.0")?
+        assert plan.repo == "acme/tiny-model"
+        assert plan.revision == "v1.0"
+        assert plan.files.len() == 5u64
+        assert plan.total_bytes == 21366u64
+        assert plan.files[0].path == "config.json"
+        assert plan.files[0].size == 512u64
+        assert plan.files[0].url == "https://huggingface.co/acme/tiny-model/resolve/v1.0/config.json"
+        assert plan.files[0].sha256 is .None
+        assert plan.files[1].path == "model.safetensors"
+        assert plan.files[1].size == 20480u64
+        assert plan.files[1].sha256 is .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        assert plan.files[3].path == "sub dir/é.txt"
+        assert plan.files[3].url == "https://huggingface.co/acme/tiny-model/resolve/v1.0/sub%20dir/%C3%A9.txt"
+
+        let many: PlanError = plan_error_of(info, "acme/tiny-model", "v1.0", PlanLimits { max_files: 4u64 })
+        match many {
+            PlanError.TooManyFiles { limit, got } => {
+                assert limit == 4u64
+                assert got == 5u64
+            },
+            _ => assert false,
+        }
+
+        let too_big_file: PlanError = plan_error_of(info, "acme/tiny-model", "v1.0", PlanLimits { max_file_bytes: 1024u64 })
+        match too_big_file {
+            PlanError.FileTooLarge { path, size, limit } => {
+                assert path == "model.safetensors"
+                assert size == 20480u64
+                assert limit == 1024u64
+            },
+            _ => assert false,
+        }
+
+        let too_big_total: PlanError = plan_error_of(info, "acme/tiny-model", "v1.0", PlanLimits { max_total_bytes: 21000u64 })
+        match too_big_total {
+            PlanError.TotalTooLarge { limit } => assert limit == 21000u64,
+            _ => assert false,
+        }
+
+        let exact: DownloadPlan = build_plan(info, "acme/tiny-model", "v1.0", PlanLimits { max_total_bytes: 21366u64 })?
+        assert exact.total_bytes == 21366u64
+
+        let no_sizes: ModelInfo = parse_model_info(fixture_text("model_no_sizes.json")?)?
+        let unknown: PlanError = plan_error_of(no_sizes, "acme/tiny-model", "main", PlanLimits {})
+        match unknown {
+            PlanError.UnknownSize { path } => assert path == "config.json",
+            _ => assert false,
+        }
+
+        let empty: ModelInfo = parse_model_info(fixture_text("model_empty.json")?)?
+        let none: PlanError = plan_error_of(empty, "acme/tiny-model", "main", PlanLimits {})
+        match none {
+            PlanError.NoFiles => (),
+            _ => assert false,
+        }
+
+        let dup_siblings: Vec<Sibling> = []
+        dup_siblings.push(Sibling { path: "a.bin", size: Option.Some(1u64) })
+        dup_siblings.push(Sibling { path: "a.bin", size: Option.Some(1u64) })
+        let dup_info: ModelInfo = ModelInfo { id: "acme/x", siblings: dup_siblings }
+        let dup: PlanError = plan_error_of(dup_info, "acme/x", "main", PlanLimits {})
+        match dup {
+            PlanError.DuplicatePath { path } => assert path == "a.bin",
+            _ => assert false,
+        }
+
+        let bad_repo: PlanError = plan_error_of(info, "bad", "main", PlanLimits {})
+        match bad_repo {
+            PlanError.Url { .. } => (),
+            _ => assert false,
+        }
+
+    }
+}
+
+
+// --- content-range and range response validation --------------------------
+
+test "content range parser is strict and range header validates bounds" {
+    assert range_header_value(0u64, 4u64)? == "bytes 0-4"
+    assert range_header_value(5u64, 5u64)? == "bytes 5-5"
+    let bad_header: bool = try {
+        let _ = range_header_value(5u64, 4u64)?
+        false
+    } catch {
+        err => match err {
+            RangeError.InvalidExpectation { .. } => true,
+            _ => false,
+        },
+    }
+    assert bad_header
+
+    let cr = parse_content_range("bytes 0-4/11")
+    match cr {
+        .Some(v) => {
+            assert v.start == 0u64
+            assert v.end == 4u64
+            assert v.total == 11u64
+        },
+        .None => assert false,
+    }
+    let spaced = parse_content_range("  bytes 5-10/11  ")
+    assert spaced is .Some(ContentRange { start: 5u64, end: 10u64, total: 11u64 })
+
+    assert parse_content_range("").is_none()
+    assert parse_content_range("items 0-4/11").is_none()
+    assert parse_content_range("bytes */11").is_none()
+    assert parse_content_range("bytes 4-3/11").is_none()
+    assert parse_content_range("bytes 0-11/11").is_none()
+    assert parse_content_range("bytes 0-4/*").is_none()
+    assert parse_content_range("bytes 0-4/0").is_none()
+    assert parse_content_range("bytes 0-4").is_none()
+    assert parse_content_range("bytes 0-4/11 extra").is_none()
+    assert parse_content_range("bytes 0-4/18446744073709551616").is_none()
+    assert parse_content_range("bytes +0-4/11").is_none()
+}
+
+test "range validation accepts exact partial chunks and full fallback" {
+    provide { std.sys.Host } {
+        let first: Vec<u8> = fixture_bytes("range_first.txt")?
+        let second: Vec<u8> = fixture_bytes("range_second.txt")?
+        let full: Vec<u8> = fixture_bytes("range_full.txt")?
+        assert first.len() == 5u64
+        assert second.len() == 6u64
+        assert full.len() == 11u64
+
+        let partial_headers: Vec<Header> = headers2("Content-Range", "bytes 0-4/11", "ETag", "\"v1\"")
+        let partial_headers: Vec<Header> = {
+            let h = partial_headers
+            h.push(hdr("Content-Length", "5"))
+            h
+        }
+        let resp_first: Response = Response { status: 206u16, headers: partial_headers, body: first.clone() }
+        let exp_first: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64, etag: Option.Some("\"v1\"") }
+        let out_first: RangeOutcome = validate_range_response(resp_first, exp_first)?
+        match out_first {
+            RangeOutcome.Partial { start, end, total, etag } => {
+                assert start == 0u64
+                assert end == 4u64
+                assert total == 11u64
+                assert etag is .Some("\"v1\"")
+            },
+            _ => assert false,
+        }
+
+        let lower_headers: Vec<Header> = [
+            hdr("content-range", "bytes 5-10/11"),
+            hdr("content-length", "6"),
+            hdr("etag", "\"v1\""),
+        ]
+        let resp_second: Response = Response { status: 206u16, headers: lower_headers, body: second.clone() }
+        let exp_second: RangeExpectation = RangeExpectation { start: 5u64, end: 10u64, total: 11u64, etag: Option.Some("\"v1\"") }
+        let out_second: RangeOutcome = validate_range_response(resp_second, exp_second)?
+        match out_second {
+            RangeOutcome.Partial { start, end, total, etag } => {
+                assert start == 5u64
+                assert end == 10u64
+                assert total == 11u64
+                assert etag is .Some("\"v1\"")
+            },
+            _ => assert false,
+        }
+
+        let full_headers: Vec<Header> = headers2("Content-Length", "11", "ETag", "\"whole\"")
+        let resp_full: Response = Response { status: 200u16, headers: full_headers, body: full.clone() }
+        let exp_full: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64, etag: Option.None }
+        let out_full: RangeOutcome = validate_range_response(resp_full, exp_full)?
+        match out_full {
+            RangeOutcome.Complete { total, etag } => {
+                assert total == 11u64
+                assert etag is .Some("\"whole\"")
+            },
+            _ => assert false,
+        }
+
+    }
+}
+
+
+test "range validation fails closed on mismatches and unsafe resume responses" {
+    provide { std.sys.Host } {
+        let first: Vec<u8> = fixture_bytes("range_first.txt")?
+        let full: Vec<u8> = fixture_bytes("range_full.txt")?
+        let exp: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64 }
+        let good_headers: Vec<Header> = headers2("Content-Range", "bytes 0-4/11", "Content-Length", "5")
+        let good: Response = Response { status: 206u16, headers: good_headers, body: first.clone() }
+
+        let e_total0: RangeExpectation = RangeExpectation { start: 0u64, end: 0u64, total: 0u64 }
+        match range_error_of(good, e_total0) {
+            RangeError.InvalidExpectation { .. } => (),
+            _ => assert false,
+        }
+        let e_reversed: RangeExpectation = RangeExpectation { start: 5u64, end: 4u64, total: 11u64 }
+        match range_error_of(good, e_reversed) {
+            RangeError.InvalidExpectation { .. } => (),
+            _ => assert false,
+        }
+        let e_past_end: RangeExpectation = RangeExpectation { start: 0u64, end: 11u64, total: 11u64 }
+        match range_error_of(good, e_past_end) {
+            RangeError.InvalidExpectation { .. } => (),
+            _ => assert false,
+        }
+        let e_empty_etag: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64, etag: Option.Some("") }
+        match range_error_of(good, e_empty_etag) {
+            RangeError.InvalidExpectation { .. } => (),
+            _ => assert false,
+        }
+
+        let not_found: Response = Response { status: 404u16, body: [] }
+        match range_error_of(not_found, exp) {
+            RangeError.UnexpectedStatus { status } => assert status == 404u16,
+            _ => assert false,
+        }
+        let unsatisfiable: Response = Response { status: 416u16, body: [] }
+        match range_error_of(unsatisfiable, exp) {
+            RangeError.UnexpectedStatus { status } => assert status == 416u16,
+            _ => assert false,
+        }
+
+        let no_cr: Response = Response { status: 206u16, body: first.clone() }
+        match range_error_of(no_cr, exp) {
+            RangeError.MissingHeader { name } => assert name == "Content-Range",
+            _ => assert false,
+        }
+        let bad_cr: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-4/*")], body: first.clone() }
+        match range_error_of(bad_cr, exp) {
+            RangeError.InvalidContentRange { value } => assert value == "bytes 0-4/*",
+            _ => assert false,
+        }
+        let dup_cr: Response = Response {
+            status: 206u16,
+            headers: [hdr("Content-Range", "bytes 0-4/11"), hdr("content-range", "bytes 0-4/11")],
+            body: first.clone(),
+        }
+        match range_error_of(dup_cr, exp) {
+            RangeError.DuplicateHeader { name } => assert name == "Content-Range",
+            _ => assert false,
+        }
+        let wrong_span: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-3/11")], body: first.clone() }
+        match range_error_of(wrong_span, exp) {
+            RangeError.RangeMismatch { expected_start, expected_end, got_start, got_end } => {
+                assert expected_start == 0u64
+                assert expected_end == 4u64
+                assert got_start == 0u64
+                assert got_end == 3u64
+            },
+            _ => assert false,
+        }
+        let wrong_total: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-4/12")], body: first.clone() }
+        match range_error_of(wrong_total, exp) {
+            RangeError.TotalMismatch { expected, got } => {
+                assert expected == 11u64
+                assert got == 12u64
+            },
+            _ => assert false,
+        }
+        let wrong_total_expected: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 12u64 }
+        let cr_11: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-4/11")], body: first.clone() }
+        match range_error_of(cr_11, wrong_total_expected) {
+            RangeError.TotalMismatch { expected, got } => {
+                assert expected == 12u64
+                assert got == 11u64
+            },
+            _ => assert false,
+        }
+        let short_body: Vec<u8> = std.bytes.of_str("hell")
+        let short: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-4/11")], body: short_body }
+        match range_error_of(short, exp) {
+            RangeError.BodyLength { got, expected } => {
+                assert got == 4u64
+                assert expected == 5u64
+            },
+            _ => assert false,
+        }
+        let bad_cl: Response = Response {
+            status: 206u16,
+            headers: headers2("Content-Range", "bytes 0-4/11", "Content-Length", "6"),
+            body: first.clone(),
+        }
+        match range_error_of(bad_cl, exp) {
+            RangeError.ContentLengthMismatch { header, body } => {
+                assert header == 6u64
+                assert body == 5u64
+            },
+            _ => assert false,
+        }
+        let junk_cl: Response = Response {
+            status: 206u16,
+            headers: headers2("Content-Range", "bytes 0-4/11", "Content-Length", "five"),
+            body: first.clone(),
+        }
+        match range_error_of(junk_cl, exp) {
+            RangeError.InvalidContentLength { value } => assert value == "five",
+            _ => assert false,
+        }
+        let dup_cl: Response = Response {
+            status: 206u16,
+            headers: [
+                hdr("Content-Range", "bytes 0-4/11"),
+                hdr("Content-Length", "5"),
+                hdr("content-length", "5"),
+            ],
+            body: first.clone(),
+        }
+        match range_error_of(dup_cl, exp) {
+            RangeError.DuplicateHeader { name } => assert name == "Content-Length",
+            _ => assert false,
+        }
+        let etag_wrong: Response = Response {
+            status: 206u16,
+            headers: [
+                hdr("Content-Range", "bytes 0-4/11"),
+                hdr("ETag", "\"new\""),
+            ],
+            body: first.clone(),
+        }
+        let etag_exp: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64, etag: Option.Some("\"old\"") }
+        match range_error_of(etag_wrong, etag_exp) {
+            RangeError.EntityTagMismatch { expected, got } => {
+                assert expected == "\"old\""
+                assert got == "\"new\""
+            },
+            _ => assert false,
+        }
+        let etag_missing: Response = Response { status: 206u16, headers: [hdr("Content-Range", "bytes 0-4/11")], body: first.clone() }
+        match range_error_of(etag_missing, etag_exp) {
+            RangeError.EntityTagMismatch { expected, got } => {
+                assert expected == "\"old\""
+                assert got == ""
+            },
+            _ => assert false,
+        }
+
+        let resume_at_five: RangeExpectation = RangeExpectation { start: 5u64, end: 10u64, total: 11u64 }
+        let full_resp: Response = Response { status: 200u16, body: full.clone() }
+        match range_error_of(full_resp, resume_at_five) {
+            RangeError.UnexpectedFull { status, start } => {
+                assert status == 200u16
+                assert start == 5u64
+            },
+            _ => assert false,
+        }
+        let trunc_full: Response = Response { status: 200u16, body: first.clone() }
+        match range_error_of(trunc_full, exp) {
+            RangeError.BodyLength { got, expected } => {
+                assert got == 5u64
+                assert expected == 11u64
+            },
+            _ => assert false,
+        }
+        let full_bad_cl: Response = Response {
+            status: 200u16,
+            headers: [hdr("Content-Length", "5")],
+            body: full.clone(),
+        }
+        match range_error_of(full_bad_cl, exp) {
+            RangeError.ContentLengthMismatch { header, body } => {
+                assert header == 5u64
+                assert body == 11u64
+            },
+            _ => assert false,
+        }
+
+    }
+}
+
+
+// --- injected-transport client --------------------------------------------
+
+test "client fetches fixture metadata over injected transport without credentials" {
+    provide { std.sys.Host } {
+        let metadata_body: Vec<u8> = fixture_bytes("model_basic.json")?
+        let url: str = model_revision_api_url("acme/tiny-model", "v1.0")?
+        let no_headers: Vec<Header> = []
+        let resp_headers: Vec<Header> = [hdr("Content-Type", "application/json")]
+        let client: Client = Client.new("acme/tiny-model", "v1.0", 4096u64)?
+        assert client.repo() == "acme/tiny-model"
+        assert client.revision() == "v1.0"
+        assert client.max_response_bytes() == 4096u64
+
+        let info: ModelInfo = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.None,
+                Option.Some("application/json"),
+                Option.None,
+                4096u64,
+                Option.None,
+                200u16,
+                resp_headers.clone(),
+                metadata_body.clone(),
+            )
+        } {
+            client.fetch_model_info()?
+        }
+        assert info.id == "acme/tiny-model"
+        assert info.siblings.len() == 5u64
+
+        let not_found: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.None,
+                Option.Some("application/json"),
+                Option.None,
+                4096u64,
+                Option.None,
+                404u16,
+                no_headers.clone(),
+                std.bytes.of_str("not found"),
+            )
+        } {
+            model_info_error(client)
+        }
+        match not_found {
+            ClientError.HttpStatus { status } => assert status == 404u16,
+            _ => assert false,
+        }
+
+        let tiny_client: Client = Client.new("acme/tiny-model", "v1.0", 16u64)?
+        let too_large: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.None,
+                Option.Some("application/json"),
+                Option.None,
+                16u64,
+                Option.None,
+                200u16,
+                resp_headers.clone(),
+                metadata_body.clone(),
+            )
+        } {
+            model_info_error(tiny_client)
+        }
+        match too_large {
+            ClientError.ResponseTooLarge { got, limit } => {
+                assert got == metadata_body.len()
+                assert limit == 16u64
+            },
+            _ => assert false,
+        }
+
+        let transport_fail: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.None,
+                Option.Some("application/json"),
+                Option.None,
+                4096u64,
+                Option.Some("fixture transport offline"),
+                200u16,
+                no_headers.clone(),
+                [],
+            )
+        } {
+            model_info_error(client)
+        }
+        match transport_fail {
+            ClientError.Transport { err } => assert err.detail == "fixture transport offline",
+            _ => assert false,
+        }
+
+        let bad_json: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.None,
+                Option.Some("application/json"),
+                Option.None,
+                4096u64,
+                Option.None,
+                200u16,
+                resp_headers.clone(),
+                std.bytes.of_str("{broken"),
+            )
+        } {
+            model_info_error(client)
+        }
+        match bad_json {
+            ClientError.Metadata { .. } => (),
+            _ => assert false,
+        }
+
+    }
+}
+
+
+test "client plans downloads and validates ranges with identity encoding" {
+    provide { std.sys.Host } {
+        let info: ModelInfo = parse_model_info(fixture_text("model_basic.json")?)?
+        let client: Client = Client.new("acme/tiny-model", "main", 64u64)?
+        let plan: DownloadPlan = client.plan_download(info, PlanLimits {})?
+        assert plan.files.len() == 5u64
+        assert plan.total_bytes == 21366u64
+        assert plan.files[3].url == "https://huggingface.co/acme/tiny-model/resolve/main/sub%20dir/%C3%A9.txt"
+
+        let first: Vec<u8> = fixture_bytes("range_first.txt")?
+        let resp_headers: Vec<Header> = [
+            hdr("Content-Range", "bytes 0-4/11"),
+            hdr("Content-Length", "5"),
+            hdr("ETag", "\"v1\""),
+        ]
+        let path: str = "sub dir/é.txt"
+        let url: str = file_url("acme/tiny-model", "main", path)?
+        let exp_partial: RangeExpectation = RangeExpectation {
+            start: 0u64,
+            end: 4u64,
+            total: 11u64,
+            etag: Option.Some("\"v1\""),
+        }
+        let outcome: RangeOutcome = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.Some("bytes 0-4"),
+                Option.None,
+                Option.Some("identity"),
+                64u64,
+                Option.None,
+                206u16,
+                resp_headers.clone(),
+                first.clone(),
+            )
+        } {
+            client.fetch_range(path, exp_partial)?
+        }
+        match outcome {
+            RangeOutcome.Partial { start, end, total, etag } => {
+                assert start == 0u64
+                assert end == 4u64
+                assert total == 11u64
+                assert etag is .Some("\"v1\"")
+            },
+            _ => assert false,
+        }
+
+        let full: Vec<u8> = fixture_bytes("range_full.txt")?
+        let full_headers: Vec<Header> = [hdr("Content-Length", "11")]
+        let exp_zero_etag: RangeExpectation = RangeExpectation { start: 0u64, end: 4u64, total: 11u64 }
+        let full_outcome: RangeOutcome = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.Some("bytes 0-4"),
+                Option.None,
+                Option.Some("identity"),
+                64u64,
+                Option.None,
+                200u16,
+                full_headers.clone(),
+                full.clone(),
+            )
+        } {
+            client.fetch_range(path, exp_zero_etag)?
+        }
+        match full_outcome {
+            RangeOutcome.Complete { total, etag } => {
+                assert total == 11u64
+                assert etag is .None
+            },
+            _ => assert false,
+        }
+
+        let exp_resume: RangeExpectation = RangeExpectation { start: 5u64, end: 10u64, total: 11u64 }
+        let resume_full: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.Some("bytes 5-10"),
+                Option.None,
+                Option.Some("identity"),
+                64u64,
+                Option.None,
+                200u16,
+                full_headers.clone(),
+                full.clone(),
+            )
+        } {
+            fetch_range_error(client, path, exp_resume)
+        }
+        match resume_full {
+            ClientError.Range { err } => match err {
+                RangeError.UnexpectedFull { status, start } => {
+                    assert status == 200u16
+                    assert start == 5u64
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        let wrong_cr_headers: Vec<Header> = [hdr("Content-Range", "bytes 1-4/11")]
+        let bad_range: ClientError = provide {
+            FixtureTransport(
+                url.clone(),
+                Option.Some("bytes 0-4"),
+                Option.None,
+                Option.Some("identity"),
+                64u64,
+                Option.None,
+                206u16,
+                wrong_cr_headers,
+                first.clone(),
+            )
+        } {
+            fetch_range_error(client, path, exp_zero_etag)
+        }
+        match bad_range {
+            ClientError.Range { err } => match err {
+                RangeError.RangeMismatch { .. } => (),
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        let bad_path: ClientError = provide {
+            FixtureTransport(
+                "https://unused.invalid/",
+                Option.Some("bytes 0-4"),
+                Option.None,
+                Option.Some("identity"),
+                64u64,
+                Option.None,
+                206u16,
+                [],
+                [],
+            )
+        } {
+            fetch_range_error(client, "../escape", exp_zero_etag)
+        }
+        match bad_path {
+            ClientError.Url { err } => match err {
+                UrlError.Path { .. } => (),
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+    }
+}

@@ -1,0 +1,183 @@
+/// Safe Hugging Face Hub URL construction for model repositories, revisions, and files.
+///
+/// Only `https://huggingface.co` is ever produced. Repository and revision names are
+/// restricted to a conservative path-safe ASCII subset; file paths are validated segment
+/// by segment and percent-encoded per segment, so user input cannot change the origin,
+/// escape the repository path, inject a query/fragment, or traverse parents.
+namespace hub
+
+pub const HUB_ORIGIN: str = "https://huggingface.co"
+pub const MAX_REPO_SEGMENT_BYTES: u64 = 96u64;
+pub const MAX_REPO_BYTES: u64 = 200u64;
+pub const MAX_REVISION_BYTES: u64 = 128u64;
+pub const MAX_PATH_BYTES: u64 = 1024u64;
+pub const MAX_PATH_SEGMENTS: u64 = 128u64;
+
+/// Why a repository id, revision, or repository file path was rejected.
+@derive(std.Eq)
+pub enum UrlError {
+    Repo { reason: str },
+    Revision { reason: str },
+    Path { reason: str },
+}
+
+priv fn url_byte_ok(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) // 0-9
+        || (b >= 65u8 && b <= 90u8) // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 45u8 // -
+        || b == 46u8 // .
+        || b == 95u8 // _
+}
+
+/// Validates a model repository id of the exact form `owner/name`.
+///
+/// Each segment is 1..=96 bytes of `[A-Za-z0-9._-]` and is neither `.` nor `..`; the whole
+/// id is at most 200 bytes. This covers ordinary Hugging Face model ids and deliberately
+/// excludes single-segment ids, extra slashes, whitespace, `%`, `@`, `?`, and `#`.
+pub fn validate_repo(repo: str) fails { UrlError } {
+    let n: u64 = repo.len()
+    if n == 0u64 {
+        fail UrlError.Repo { reason: "repository id is empty" }
+    }
+    if n > MAX_REPO_BYTES {
+        fail UrlError.Repo { reason: "repository id exceeds 200 bytes" }
+    }
+    let parts: Vec<str> = repo.split("/")
+    if parts.len() != 2u64 {
+        fail UrlError.Repo { reason: "repository id must be owner/name" }
+    }
+    for part in parts {
+        let plen: u64 = part.len()
+        if plen == 0u64 {
+            fail UrlError.Repo { reason: "repository id has an empty segment" }
+        }
+        if plen > MAX_REPO_SEGMENT_BYTES {
+            fail UrlError.Repo { reason: "repository id segment exceeds 96 bytes" }
+        }
+        if part == "." || part == ".." {
+            fail UrlError.Repo { reason: "repository id segment must not be . or .." }
+        }
+        let bytes: [u8] = part
+        for i in 0..bytes.len {
+            if !url_byte_ok(bytes[i]) {
+                fail UrlError.Repo {
+                    reason: "repository id allows only ASCII letters, digits, dot, underscore, and hyphen",
+                }
+            }
+        }
+    }
+}
+
+/// Validates a single-path-segment revision such as `main`, a tag, or a commit SHA.
+///
+/// Revisions are 1..=128 bytes of `[A-Za-z0-9._-]` and are neither `.` nor `..`. Slashed git
+/// refs such as `refs/pr/1` are intentionally outside this scope; pass a commit SHA or a
+/// simple branch/tag name instead.
+pub fn validate_revision(revision: str) fails { UrlError } {
+    let n: u64 = revision.len()
+    if n == 0u64 {
+        fail UrlError.Revision { reason: "revision is empty" }
+    }
+    if n > MAX_REVISION_BYTES {
+        fail UrlError.Revision { reason: "revision exceeds 128 bytes" }
+    }
+    if revision == "." || revision == ".." {
+        fail UrlError.Revision { reason: "revision must not be . or .." }
+    }
+    let bytes: [u8] = revision
+    for i in 0..bytes.len {
+        if !url_byte_ok(bytes[i]) {
+            fail UrlError.Revision {
+                reason: "revision allows only ASCII letters, digits, dot, underscore, and hyphen",
+            }
+        }
+    }
+}
+
+/// Validates a repository-relative file path.
+///
+/// The path is non-empty, at most 1024 bytes and 128 `/`-separated segments, with no empty
+/// segment, leading/trailing slash, backslash, control byte, or `.`/`..` segment. Other
+/// UTF-8 bytes (spaces, Unicode, `?`, `#`, `%`, etc.) are allowed and later percent-encoded.
+pub fn validate_path(path: str) fails { UrlError } {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        fail UrlError.Path { reason: "path is empty" }
+    }
+    if n > MAX_PATH_BYTES {
+        fail UrlError.Path { reason: "path exceeds 1024 bytes" }
+    }
+    let bytes: [u8] = path
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b == 92u8 {
+            fail UrlError.Path { reason: "path must not contain a backslash" }
+        }
+        if b < 32u8 || b == 127u8 {
+            fail UrlError.Path { reason: "path must not contain ASCII control bytes" }
+        }
+    }
+    if bytes[0] == 47u8 {
+        fail UrlError.Path { reason: "path must not start with /" }
+    }
+    if bytes[n - 1u64] == 47u8 {
+        fail UrlError.Path { reason: "path must not end with /" }
+    }
+    let segments: Vec<str> = path.split("/")
+    if segments.len() > MAX_PATH_SEGMENTS {
+        fail UrlError.Path { reason: "path exceeds 128 segments" }
+    }
+    for seg in segments {
+        if seg.len() == 0u64 {
+            fail UrlError.Path { reason: "path has an empty segment" }
+        }
+        if seg == "." || seg == ".." {
+            fail UrlError.Path { reason: "path must not contain . or .. segments" }
+        }
+    }
+}
+
+/// Latest-revision model metadata API URL, with `blobs=true` to request sibling sizes.
+///
+/// `https://huggingface.co/api/models/{owner/name}?blobs=true`
+pub fn model_api_url(repo: str) -> str fails { UrlError } {
+    validate_repo(repo)?
+    "https://huggingface.co/api/models/$repo?blobs=true"
+}
+
+/// Revision-pinned model metadata API URL, with `blobs=true`.
+///
+/// `https://huggingface.co/api/models/{owner/name}/revision/{revision}?blobs=true`
+pub fn model_revision_api_url(repo: str, revision: str) -> str fails { UrlError } {
+    validate_repo(repo)?
+    validate_revision(revision)?
+    "https://huggingface.co/api/models/$repo/revision/$revision?blobs=true"
+}
+
+/// Percent-encodes one path segment (unreserved ASCII kept, everything else as `%XX`).
+pub fn encode_path_segment(segment: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, segment)
+    out
+}
+
+/// Revision-pinned raw file URL for a repository-relative path.
+///
+/// `https://huggingface.co/{owner/name}/resolve/{revision}/{encoded-path}`
+pub fn file_url(repo: str, revision: str, path: str) -> str fails { UrlError } {
+    validate_repo(repo)?
+    validate_revision(revision)?
+    validate_path(path)?
+    let out: str = "https://huggingface.co/$repo/resolve/$revision/"
+    let segments: Vec<str> = path.split("/")
+    let first: bool = true
+    for seg in segments {
+        if !first {
+            out.push("/")
+        }
+        std.url.encode_component(mut out, seg)
+        first = false
+    }
+    out
+}

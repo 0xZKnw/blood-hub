@@ -1,0 +1,10 @@
+{
+  "id": "acme/tiny-model",
+  "siblings": [
+    {
+      "rfilename": "weights.bin",
+      "size": 10,
+      "lfs": {"sha256": "not-hex", "size": 10}
+    }
+  ]
+}

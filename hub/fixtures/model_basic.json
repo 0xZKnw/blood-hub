@@ -1,0 +1,49 @@
+{
+  "id": "acme/tiny-model",
+  "modelId": "acme/tiny-model",
+  "sha": "0123456789abcdef0123456789abcdef01234567",
+  "private": false,
+  "gated": false,
+  "disabled": false,
+  "downloads": 1234,
+  "likes": 7,
+  "library_name": "transformers",
+  "pipeline_tag": "text-generation",
+  "ignored_object": {"nested": [1, 2, 3]},
+  "tags": ["safetensors", "tiny"],
+  "cardData": {"license": "apache-2.0"},
+  "siblings": [
+    {
+      "rfilename": "config.json",
+      "size": 512,
+      "blobId": "blob-config-512"
+    },
+    {
+      "rfilename": "model.safetensors",
+      "size": 20480,
+      "blobId": "blob-weights-20480",
+      "lfs": {
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "size": 20480,
+        "pointerSize": 128
+      }
+    },
+    {
+      "rfilename": "tokenizer/tokenizer.json",
+      "size": 300,
+      "blobId": "blob-tokenizer-300"
+    },
+    {
+      "rfilename": "sub dir/\u00e9.txt",
+      "size": 10,
+      "lfs": {
+        "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "size": 10
+      }
+    },
+    {
+      "rfilename": "README.md",
+      "size": 64
+    }
+  ]
+}

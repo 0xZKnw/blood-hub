@@ -1,0 +1,5 @@
+.blood/
+hub/.blood/
+*.o
+*.obj
+.DS_Store
